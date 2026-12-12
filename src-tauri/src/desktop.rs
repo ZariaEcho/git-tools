@@ -182,19 +182,27 @@ impl Host {
         let log_dir = configstore::local_data_dir().join("logs");
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("odgit"));
         let share = if root.is_empty() { None } else { Some(root) };
-        match crate::git::resolve_bundled_git(&exe, None) {
+        match crate::git::resolve_program_git(&exe, None) {
             Ok(bin) => Self {
                 git: Git::new(bin, log_dir, PathCanon::system(), share),
                 store,
                 git_ok: true,
             },
             Err(_) => Self {
-                git: Git::new(PathBuf::from("git"), log_dir, PathCanon::system(), share),
+                git: Git::new(missing_mingit(&exe), log_dir, PathCanon::system(), share),
                 store,
                 git_ok: false,
             },
         }
     }
+}
+
+fn missing_mingit(exe: &Path) -> PathBuf {
+    exe.parent()
+        .unwrap_or(Path::new("."))
+        .join("mingit")
+        .join("cmd")
+        .join("git.exe")
 }
 
 pub fn home_view(git: &Git, store: &Store, git_ok: bool) -> HomeView {
