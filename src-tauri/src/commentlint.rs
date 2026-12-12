@@ -6,6 +6,9 @@ enum Kind {
     Rust,
     Ps1,
     Toml,
+    Script,
+    Style,
+    Html,
 }
 
 pub fn scan_product(manifest: &Path) -> Result<(), String> {
@@ -16,6 +19,11 @@ pub fn scan_product(manifest: &Path) -> Result<(), String> {
     push_file(&manifest.join("Cargo.toml"), &mut files);
     if let Some(parent) = manifest.parent() {
         collect(&parent.join("scripts"), "ps1", &mut files);
+        collect(&parent.join("src"), "ts", &mut files);
+        collect(&parent.join("src"), "tsx", &mut files);
+        collect(&parent.join("src"), "css", &mut files);
+        push_file(&parent.join("vite.config.ts"), &mut files);
+        push_file(&parent.join("index.html"), &mut files);
     }
     files.sort();
     let mut errors = Vec::new();
@@ -35,6 +43,15 @@ pub fn scan_product(manifest: &Path) -> Result<(), String> {
 pub fn scan_text(name: &str, text: &str) -> Result<(), String> {
     let kind = kind_of(name);
     let chars: Vec<char> = text.chars().collect();
+    if kind == Kind::Script {
+        return scan_script(name, &chars);
+    }
+    if kind == Kind::Style {
+        return scan_style(name, &chars);
+    }
+    if kind == Kind::Html {
+        return scan_html(name, &chars);
+    }
     let mut i = 0usize;
     let mut line = 1usize;
     if chars.first() == Some(&'\u{feff}') {
@@ -123,6 +140,9 @@ fn kind_of(name: &str) -> Kind {
     match ext {
         "rs" => Kind::Rust,
         "ps1" | "psm1" => Kind::Ps1,
+        "ts" | "tsx" | "js" | "jsx" => Kind::Script,
+        "css" => Kind::Style,
+        "html" | "htm" => Kind::Html,
         _ => Kind::Toml,
     }
 }
@@ -280,6 +300,165 @@ fn hash_mark() -> String {
     char::from(35).to_string()
 }
 
+enum Mode {
+    Code,
+    Quote,
+    Template,
+}
+
+fn scan_script(name: &str, chars: &[char]) -> Result<(), String> {
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut mode = Mode::Code;
+    let mut quote = '"';
+    let mut brace = 0i32;
+    let mut interp: Vec<i32> = Vec::new();
+    if chars.first() == Some(&'\u{feff}') {
+        i = 1;
+    }
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        match mode {
+            Mode::Code => {
+                if c == '"' || c == '\'' {
+                    quote = c;
+                    mode = Mode::Quote;
+                    i += 1;
+                    continue;
+                }
+                if c == '`' {
+                    mode = Mode::Template;
+                    i += 1;
+                    continue;
+                }
+                if c == '/' && peek(chars, i) == Some('/') {
+                    return Err(hit(name, line, &two_slash()));
+                }
+                if c == '/' && peek(chars, i) == Some('*') {
+                    return Err(hit(name, line, &slash_star()));
+                }
+                if c == '{' {
+                    brace += 1;
+                } else if c == '}' {
+                    if brace == 0 {
+                        if let Some(prev) = interp.pop() {
+                            brace = prev;
+                            mode = Mode::Template;
+                        }
+                    } else {
+                        brace -= 1;
+                    }
+                }
+                i += 1;
+            }
+            Mode::Quote => {
+                if c == '\\' {
+                    i += 2;
+                    if i <= chars.len() && chars.get(i - 1) == Some(&'\n') {
+                        line += 1;
+                    }
+                    continue;
+                }
+                if c == quote {
+                    mode = Mode::Code;
+                }
+                i += 1;
+            }
+            Mode::Template => {
+                if c == '\\' {
+                    i += 2;
+                    if i <= chars.len() && chars.get(i - 1) == Some(&'\n') {
+                        line += 1;
+                    }
+                    continue;
+                }
+                if c == '`' {
+                    mode = Mode::Code;
+                    i += 1;
+                    continue;
+                }
+                if c == '$' && peek(chars, i) == Some('{') {
+                    interp.push(brace);
+                    brace = 0;
+                    mode = Mode::Code;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn scan_style(name: &str, chars: &[char]) -> Result<(), String> {
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut quote = '\0';
+    if chars.first() == Some(&'\u{feff}') {
+        i = 1;
+    }
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if quote != '\0' {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == quote {
+                quote = '\0';
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = c;
+            i += 1;
+            continue;
+        }
+        if c == '/' && peek(chars, i) == Some('*') {
+            return Err(hit(name, line, &slash_star()));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn scan_html(name: &str, chars: &[char]) -> Result<(), String> {
+    let mut i = 0usize;
+    let mut line = 1usize;
+    if chars.first() == Some(&'\u{feff}') {
+        i = 1;
+    }
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if c == '<'
+            && peek(chars, i) == Some('!')
+            && chars.get(i + 2) == Some(&'-')
+            && chars.get(i + 3) == Some(&'-')
+        {
+            return Err(hit(name, line, "<!--"));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +499,32 @@ mod tests {
 
         scan_product(Path::new(env!("CARGO_MANIFEST_DIR"))).expect("product");
         eprintln!("pass product");
+
+        let script_line = format!("const hidden = 1; {}{} no\n", '/', '/');
+        let err = scan_text("demo.tsx", &script_line).expect_err("script line");
+        eprintln!("fail {err}");
+        assert!(err.contains(&two_slash()), "{err}");
+        let script_block = format!("const hidden = 1; {open} no {close}\n");
+        let err = scan_text("demo.ts", &script_block).expect_err("script block");
+        eprintln!("fail {err}");
+        assert!(err.contains(&slash_star()), "{err}");
+        scan_text(
+            "demo.tsx",
+            "const url = \"https://nas/设计\";\nconst name = `a ${1}`;\n",
+        )
+        .expect("script strings");
+        eprintln!("pass script strings");
+        let style = format!("body {{ color: #fff; {open} no {close} }}\n");
+        let err = scan_text("demo.css", &style).expect_err("style block");
+        eprintln!("fail {err}");
+        assert!(err.contains(&slash_star()), "{err}");
+        scan_text("demo.css", "body { color: #fff; }\n").expect("style color");
+        eprintln!("pass style");
+        let html = format!("<p>hi</p>\n{}-- no -->\n", "<!--");
+        let err = scan_text("demo.html", &html).expect_err("html note");
+        eprintln!("fail {err}");
+        assert!(err.contains("<!--"), "{err}");
+        scan_text("demo.html", "<p>设计同步</p>\n").expect("html");
+        eprintln!("pass html");
     }
 }

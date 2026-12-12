@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "设计同步",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}
