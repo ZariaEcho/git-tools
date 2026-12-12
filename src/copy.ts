@@ -1,0 +1,16 @@
+export const largeFile = "这个文件很大，默认不提交";
+export const largeHint = "大文件会让共享磁盘上的仓库变大。";
+export const mineLabel = "我的版本";
+export const shareLabel = "共享版本";
+export const workspaceMine = "工作区里的文件是你的版本。";
+export const workspaceShare = "工作区里的这个文件已换成共享版本。";
+export const missingMine = "（你的版本里没有这个文件）";
+export const missingShare = "（共享文件夹里没有这个文件）";
+export const copied = "诊断已经复制";
+export const pickBoth = "从左右两边各选一个";
+export const nothingLinked = "还没有衔接的项目。可以扫描旧项目。";
+export const loading = "正在读取";
+export const previewing = "正在准备预览";
+export const noteLabel = "补充一句说明，可以留空";
+export const backLabel = "返回";
+export const copyLabel = "复制诊断";

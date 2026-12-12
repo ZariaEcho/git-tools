@@ -52,5 +52,9 @@ pub const RESUME_PULL: &str = "改完的文件已经提交，可以再次拉取�
 pub const RESUME_HAND: &str = "改完的文件已经提交，可以再次交给大家。";
 pub const SHARE_MISSING_FILE: &str = "（共享文件夹里没有这个文件）";
 pub const MINE_MISSING_FILE: &str = "（你的版本里没有这个文件）";
+pub const FOLDER_UNREADABLE: &str = "这个文件夹打不开";
+pub const MERGE_CANCELLED: &str = "这次合并已经取消";
+pub const PICK_BOTH: &str = "从左右两边各选一个";
+pub const DIAG_COPIED: &str = "诊断已经复制";
 
 pub const LARGE_FILE_BYTES: u64 = 50 * 1024 * 1024;
