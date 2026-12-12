@@ -43,7 +43,7 @@ fn push_local(
     scan: &OdScan<'_>,
     path: PathBuf,
 ) {
-    if !path.is_dir() {
+    if !path.is_dir() || hidden_local_name(&path) {
         return;
     }
     let text = path_str(&path);
@@ -55,6 +55,18 @@ fn push_local(
         return;
     }
     paths.push(path);
+}
+
+fn hidden_local_name(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return true;
+    };
+    let name = name.to_string_lossy();
+    if name.starts_with('.') {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("od-pull-stage") || lower.contains("vela-stage")
 }
 
 fn open_design_projects(appdata: &Path) -> Vec<PathBuf> {

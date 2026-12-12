@@ -223,6 +223,40 @@ pub fn html_title(text: &str) -> Option<String> {
     }
 }
 
+pub fn unique_title_pairs(locals: &[LocalCand], remotes: &[RemoteCand]) -> Vec<(String, String)> {
+    let mut local_hits: HashMap<String, Vec<String>> = HashMap::new();
+    let mut remote_hits: HashMap<String, Vec<String>> = HashMap::new();
+    for local in locals {
+        let Some(title) = norm_title(local.title.as_deref()) else {
+            continue;
+        };
+        local_hits
+            .entry(title)
+            .or_default()
+            .push(local.path.clone());
+    }
+    for remote in remotes {
+        let Some(title) = norm_title(remote.title.as_deref()) else {
+            continue;
+        };
+        remote_hits
+            .entry(title)
+            .or_default()
+            .push(remote.path.clone());
+    }
+    let mut pairs = Vec::new();
+    for (title, local_paths) in &local_hits {
+        let Some(remote_paths) = remote_hits.get(title) else {
+            continue;
+        };
+        if local_paths.len() == 1 && remote_paths.len() == 1 {
+            pairs.push((local_paths[0].clone(), remote_paths[0].clone()));
+        }
+    }
+    pairs.sort();
+    pairs
+}
+
 fn take(
     edges: &mut Vec<(usize, usize)>,
     locals: &[LocalCand],

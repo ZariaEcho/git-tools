@@ -20,6 +20,7 @@ pub fn find_projects(git: &Git, root: &Path) -> Result<Vec<PathBuf>, AppError> {
         }
         if depth > 0 && depth <= 4 && is_project(git, &dir) {
             hits.push(dir.clone());
+            continue;
         }
         if depth >= 4 {
             continue;
@@ -30,7 +31,11 @@ pub fn find_projects(git: &Git, root: &Path) -> Result<Vec<PathBuf>, AppError> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name == "node_modules" || name == ".git" || name == ".od-git-preview" {
+            if name == "node_modules"
+                || name == ".git"
+                || name == ".od-git-preview"
+                || name.eq_ignore_ascii_case("dist")
+            {
                 continue;
             }
             let path = entry.path();

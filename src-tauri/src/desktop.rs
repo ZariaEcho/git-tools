@@ -468,6 +468,10 @@ pub fn preview_html(
 }
 
 pub fn scan_view(git: &Git, store: &Store) -> ScanView {
+    collect_scan(git, store, true)
+}
+
+fn collect_scan(git: &Git, store: &Store, auto_link: bool) -> ScanView {
     let Ok(cfg) = load_cfg(store) else {
         return ScanView {
             share_root: String::new(),
@@ -533,6 +537,9 @@ pub fn scan_view(git: &Git, store: &Store) -> ScanView {
             remote: item.remote_path.clone(),
         })
         .collect();
+    if auto_link && link_unique_titles(git, store, &locals_cand, &remotes_cand) {
+        return collect_scan(git, store, false);
+    }
     let matched = pairing::suggest(&locals_cand, &remotes_cand, &existing);
     let suggestions: Vec<SuggestionView> = matched
         .suggestions
@@ -598,6 +605,55 @@ pub fn scan_view(git: &Git, store: &Store) -> ScanView {
         locals,
         remotes,
     }
+}
+
+fn link_unique_titles(
+    git: &Git,
+    store: &Store,
+    locals: &[pairing::LocalCand],
+    remotes: &[pairing::RemoteCand],
+) -> bool {
+    let pairs = pairing::unique_title_pairs(locals, remotes);
+    if pairs.is_empty() {
+        return false;
+    }
+    let Ok(mut cfg) = load_cfg(store) else {
+        return false;
+    };
+    let Some(root) = cfg.data.share_root.clone() else {
+        return false;
+    };
+    if root.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for (local, remote) in pairs {
+        let already = cfg.data.projects.iter().any(|item| {
+            git.canon().same(&item.local_path, &local)
+                && git.canon().same(&item.remote_path, &remote)
+        });
+        if already {
+            continue;
+        }
+        if link::confirm(
+            git,
+            git.canon(),
+            &mut cfg,
+            Path::new(&local),
+            Path::new(&remote),
+            &root,
+            &account_name(),
+            &person_name(),
+        )
+        .is_ok()
+        {
+            changed = true;
+            if let Ok(reloaded) = load_cfg(store) {
+                cfg = reloaded;
+            }
+        }
+    }
+    changed
 }
 
 pub fn add_local_folder(git: &Git, store: &Store, raw: &str) -> Result<ScanView, AppError> {
@@ -1616,7 +1672,7 @@ mod tests {
         let local = tmp.path().join("workspace");
         fs::create_dir_all(&remote).unwrap();
         fs::create_dir_all(&local).unwrap();
-        fs::write(remote.join("index.html"), "<title>品牌站</title>\n").unwrap();
+        fs::write(remote.join("index.html"), "<title>另一处</title>\n").unwrap();
         fs::write(local.join("DESIGN.md"), "# 品牌站\n\n正文\n").unwrap();
         fs::write(
             local.join(".od-git.json"),
