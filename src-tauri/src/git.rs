@@ -582,6 +582,23 @@ pub fn resolve_git(exe: &Path, resource_dir: Option<&Path>) -> Result<PathBuf, A
     first_file(&candidates)
 }
 
+pub(crate) fn resolve_program_git(
+    exe: &Path,
+    resource_dir: Option<&Path>,
+) -> Result<PathBuf, AppError> {
+    let path = resolve_git(exe, resource_dir)?;
+    if is_mingit_exe(&path) {
+        Ok(path)
+    } else {
+        Err(AppError::new(text::NO_GIT_BUNDLE))
+    }
+}
+
+fn is_mingit_exe(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "git.exe")
+        && path.components().any(|part| part.as_os_str() == "mingit")
+}
+
 fn bundled_candidates(exe: &Path, resource_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = exe.parent() {
@@ -777,6 +794,80 @@ mod tests {
         fs::write(&git, b"x").unwrap();
         let found = resolve_bundled_git(&exe, None).unwrap();
         assert_eq!(found, git);
+    }
+
+    #[test]
+    fn program_git_uses_mingit_beside_the_program_and_skips_other_gits() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("设计同步.exe");
+        fs::write(&exe, b"").unwrap();
+        let err = resolve_program_git(&exe, None).unwrap_err();
+        assert_eq!(err.message, text::NO_GIT_BUNDLE);
+        let git = dir.path().join("mingit").join("cmd").join("git.exe");
+        fs::create_dir_all(git.parent().unwrap()).unwrap();
+        fs::write(&git, b"x").unwrap();
+        assert_eq!(resolve_program_git(&exe, None).unwrap(), git);
+    }
+
+    #[test]
+    fn git_lookup_lists_files_and_not_a_path_search() {
+        let exe = Path::new(r"C:\Users\me\AppData\Local\设计同步\设计同步.exe");
+        let resource = Path::new(r"C:\Users\me\AppData\Local\设计同步");
+        let bundled = bundled_candidates(exe, Some(resource));
+        assert!(!bundled.is_empty());
+        for path in bundled {
+            assert!(path.components().count() > 1);
+            assert_eq!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("git.exe")
+            );
+        }
+        for path in platform_candidates() {
+            assert!(path.is_absolute());
+            assert!(path.parent().is_some());
+        }
+    }
+
+    #[test]
+    fn installer_puts_mingit_in_a_per_user_bundle() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let conf: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("tauri.conf.json")).unwrap())
+                .unwrap();
+        assert_eq!(conf["bundle"]["active"], true);
+        let targets = conf["bundle"]["targets"].as_array().unwrap();
+        assert!(targets.iter().any(|item| item == "nsis"));
+        assert_eq!(
+            conf["bundle"]["windows"]["nsis"]["installMode"],
+            "currentUser"
+        );
+        let resources = conf["bundle"]["resources"].as_object().unwrap();
+        assert!(resources.values().any(|item| item == "mingit/"));
+        assert!(resources.keys().any(|item| item.ends_with("mingit/")));
+        let features = conf["build"]["features"].as_array().unwrap();
+        assert!(features.iter().any(|item| item == "window"));
+        let languages = conf["bundle"]["windows"]["nsis"]["languages"]
+            .as_array()
+            .unwrap();
+        assert!(languages.iter().any(|item| item == "SimpChinese"));
+        let hooks = fs::read_to_string(root.join("windows").join("hooks.nsh")).unwrap();
+        let probe = hooks.find("FileOpen").unwrap();
+        let guard = hooks.find("odgit-git-elevate").unwrap();
+        let elevate = hooks.find("runas").unwrap();
+        assert!(probe < guard);
+        assert!(guard < elevate);
+        assert!(hooks.contains("IsUserAnAdmin"));
+        assert!(hooks.contains("$INSTDIR\\mingit\\cmd\\git.exe"));
+        assert!(!hooks.contains("RequestExecutionLevel"));
+        let lock: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(root.join("mingit.lock.json")).unwrap())
+                .unwrap();
+        assert_eq!(lock["version"], "2.47.1.windows.1");
+        assert_eq!(
+            lock["sha256"],
+            "50b04b55425b5c465d076cdb184f63a0cd0f86f6ec8bb4d5860114a713d2c29a"
+        );
+        assert_eq!(lock["file"], "MinGit-2.47.1-64-bit.zip");
     }
 
     #[cfg(unix)]

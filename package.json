@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "fetch-mingit": "node scripts/fetch-mingit.mjs",
+    "installer": "tauri build --bundles nsis --ignore-version-mismatches",
     "test": "vitest run",
     "check": "tsc --noEmit"
   },
@@ -16,6 +18,7 @@
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "2.11.5",
     "@testing-library/react": "^16.3.0",
     "@testing-library/user-event": "^14.6.1",
     "@types/react": "^19.1.0",
