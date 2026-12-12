@@ -7,7 +7,7 @@ use crate::guard;
 use crate::link;
 use crate::odscan;
 use crate::pairing;
-use crate::pathcanon::{path_str, PathCanon};
+use crate::pathcanon::{self, path_str, PathCanon};
 use crate::sharescan;
 use crate::slug;
 use crate::status::{self, Signals};
@@ -716,15 +716,18 @@ pub fn link_pair(
             project_id: found.project_id.clone(),
         });
     }
-    if !Path::new(local).is_dir() || !Path::new(remote).is_dir() {
+    let Some(local_dir) = pathcanon::first_readable_dir(local) else {
         return Err(AppError::new(text::FOLDER_UNREADABLE));
-    }
+    };
+    let Some(remote_dir) = pathcanon::first_readable_dir(remote) else {
+        return Err(AppError::new(text::FOLDER_UNREADABLE));
+    };
     let linked = link::confirm(
         git,
         git.canon(),
         &mut cfg,
-        Path::new(local),
-        Path::new(remote),
+        &local_dir,
+        &remote_dir,
         &root,
         &account_name(),
         &person_name(),
@@ -736,11 +739,11 @@ pub fn link_pair(
 
 pub fn set_share_root(git: &Git, store: &Store, raw: &str) -> Result<(), AppError> {
     let typed = raw.trim();
-    if typed.is_empty() || !Path::new(typed).is_dir() {
+    let Some(opened) = pathcanon::first_readable_dir(typed) else {
         return Err(AppError::new(text::ROOT_UNREADABLE));
-    }
+    };
     let mut cfg = load_cfg(store)?;
-    let canonical = config::set_share_root(&mut cfg, git.canon(), Path::new(typed))?;
+    let canonical = config::set_share_root(&mut cfg, git.canon(), &opened)?;
     git.set_share_root(Some(canonical));
     Ok(())
 }

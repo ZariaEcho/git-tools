@@ -1,15 +1,16 @@
 use crate::error::AppError;
 use crate::git::Git;
+use crate::pathcanon::{self, path_str};
 use crate::text;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub fn find_projects(git: &Git, root: &Path) -> Result<Vec<PathBuf>, AppError> {
-    if fs::read_dir(root).is_err() {
+    let Some(root) = pathcanon::first_readable_dir(&path_str(root)) else {
         return Err(AppError::new(text::ROOT_UNREADABLE));
-    }
-    let root_key = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    };
+    let root_key = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
     let mut stack = vec![(root.to_path_buf(), 0u32)];

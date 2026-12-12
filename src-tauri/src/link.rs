@@ -100,18 +100,14 @@ fn prepare_share(git: &Git, remote: &Path, name: &str, email: &str) -> Result<St
         return Ok("main".into());
     }
     let branch = git.current_branch(remote)?;
-    if branch.code != 0 {
-        return Err(AppError::new(text::UNREADABLE));
-    }
+    share_git_ok(remote, &branch)?;
     let branch = branch.stdout_str();
     if branch.is_empty() || branch == "HEAD" {
         return Err(AppError::new(text::NOT_ON_BRANCH));
     }
     set_receive(git, remote)?;
     let status = git.status(remote)?;
-    if status.code != 0 {
-        return Err(AppError::new(text::UNREADABLE));
-    }
+    share_git_ok(remote, &status)?;
     if status::porcelain_any(&status.stdout_str()) {
         return Err(AppError::new(text::SHARE_DIRTY_LINK));
     }
@@ -143,9 +139,7 @@ fn prepare_local(
     must(git.fetch(local)?)?;
     let remote_ref = format!("origin/{visible}");
     let remote_head = git.rev_parse(local, &remote_ref)?;
-    if remote_head.code != 0 {
-        return Err(AppError::new(text::UNREADABLE));
-    }
+    share_git_ok(remote_repo_from_url(remote_key), &remote_head)?;
     let head = git.rev_parse(local, "HEAD")?;
     if head.code == 0 {
         let base = git.merge_base(local, "HEAD", &remote_ref)?;
@@ -174,9 +168,7 @@ fn point_user_branch(
         user_has.stdout_str()
     } else {
         let main = git.rev_parse(local, &format!("origin/{visible}"))?;
-        if main.code != 0 {
-            return Err(AppError::new(text::UNREADABLE));
-        }
+        share_git_ok(local, &main)?;
         main.stdout_str()
     };
     let local_ref = format!("refs/heads/{user_branch}");
@@ -213,6 +205,18 @@ fn set_receive(git: &Git, repo: &Path) -> Result<(), AppError> {
 
 fn is_config_true(value: &str) -> bool {
     matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "on")
+}
+
+fn share_git_ok(repo: &Path, out: &GitOutput) -> Result<(), AppError> {
+    if out.code == 0 {
+        Ok(())
+    } else {
+        Err(crate::git::share_git_error(repo, out))
+    }
+}
+
+fn remote_repo_from_url(url: &str) -> &Path {
+    Path::new(url)
 }
 
 fn must(out: GitOutput) -> Result<(), AppError> {
