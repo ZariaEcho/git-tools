@@ -27,7 +27,7 @@ fn world() -> World {
     fs::create_dir_all(&remote).unwrap();
     fs::create_dir_all(&local).unwrap();
     let git = Git::new(
-        PathBuf::from("/usr/bin/git"),
+        odgit::git::resolve_git(Path::new(env!("CARGO_MANIFEST_DIR")), None).unwrap(),
         tmp.path().join("logs"),
         PathCanon::new(),
         Some(path_str(&share_root)),
@@ -514,7 +514,7 @@ fn experiment_phases_then_block_direct_edit() {
     let tmp = tempfile::tempdir().unwrap();
     let share = tmp.path().join("share-root").join("trial");
     let home = tmp.path().join("home");
-    let bin = PathBuf::from("/usr/bin/git");
+    let bin = odgit::git::resolve_git(Path::new(env!("CARGO_MANIFEST_DIR")), None).unwrap();
     let call = |role: &str, phase: &str, username: &str| {
         odgit::experiment::run(&odgit::experiment::Run {
             git_bin: bin.clone(),

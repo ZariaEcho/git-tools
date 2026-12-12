@@ -26,6 +26,7 @@ pub const LARGE_HINT: &str = "大文件会让共享磁盘上的仓库变大。";
 pub const HAND_STOP: &str = "交给大家停住了，共享文件夹还是原来的版本";
 pub const MAIN_MOVED: &str = "共享文件夹刚被别人更新";
 pub const BARE: &str = "这份目录没有可打开的项目文件";
+pub const NOT_ON_BRANCH: &str = "共享文件夹现在不在一个分支上";
 pub const RECEIVE_CONFLICT: &str = "共享仓库已有不同的接收设置，没有覆盖。";
 pub const NO_GIT_BUNDLE: &str = "没有找到随程序安装的 Git，请重新安装。";
 pub const NEED_SHARE_ROOT: &str = "先设置共享根目录";

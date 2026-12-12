@@ -150,6 +150,12 @@ impl Git {
         )
     }
 
+    pub fn merge_base(&self, repo: &Path, left: &str, right: &str) -> Result<GitOutput, AppError> {
+        check_rev(left)?;
+        check_rev(right)?;
+        self.run(repo, &["merge-base", left, right], Policy::Read)
+    }
+
     pub fn git_path(&self, repo: &Path, name: &str) -> Result<PathBuf, AppError> {
         if name.contains("..") || name.starts_with('-') {
             return Err(AppError::new(text::NOT_THIS_TIME));
@@ -567,6 +573,16 @@ impl GitOutput {
 }
 
 pub fn resolve_bundled_git(exe: &Path, resource_dir: Option<&Path>) -> Result<PathBuf, AppError> {
+    first_file(&bundled_candidates(exe, resource_dir))
+}
+
+pub fn resolve_git(exe: &Path, resource_dir: Option<&Path>) -> Result<PathBuf, AppError> {
+    let mut candidates = bundled_candidates(exe, resource_dir);
+    candidates.extend(platform_candidates());
+    first_file(&candidates)
+}
+
+fn bundled_candidates(exe: &Path, resource_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(dir) = exe.parent() {
         candidates.push(dir.join("mingit").join("cmd").join("git.exe"));
@@ -587,9 +603,33 @@ pub fn resolve_bundled_git(exe: &Path, resource_dir: Option<&Path>) -> Result<Pa
                 .join("git.exe"),
         );
     }
+    candidates
+}
+
+fn platform_candidates() -> Vec<PathBuf> {
+    if cfg!(windows) {
+        let mut paths = Vec::new();
+        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            let Ok(root) = std::env::var(key) else {
+                continue;
+            };
+            let root = PathBuf::from(root);
+            paths.push(root.join("Git").join("cmd").join("git.exe"));
+            paths.push(root.join("Git").join("bin").join("git.exe"));
+        }
+        paths
+    } else {
+        vec![
+            PathBuf::from("/usr/bin/git"),
+            PathBuf::from("/usr/local/bin/git"),
+        ]
+    }
+}
+
+fn first_file(candidates: &[PathBuf]) -> Result<PathBuf, AppError> {
     for path in candidates {
         if path.is_file() {
-            return Ok(path);
+            return Ok(path.clone());
         }
     }
     Err(AppError::new(text::NO_GIT_BUNDLE))
@@ -702,6 +742,23 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn windows_git_exe_missing_fails_then_bundled_file_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("OdGit.exe");
+        fs::write(&exe, b"").unwrap();
+        let git_exe = dir.path().join("mingit").join("cmd").join("git.exe");
+        let err = first_file(std::slice::from_ref(&git_exe)).unwrap_err();
+        eprintln!("fail {}", err.message);
+        assert_eq!(err.message, text::NO_GIT_BUNDLE);
+        fs::create_dir_all(git_exe.parent().unwrap()).unwrap();
+        fs::write(&git_exe, b"x").unwrap();
+        let found = resolve_git(&exe, None).unwrap();
+        eprintln!("pass {}", found.display());
+        assert_eq!(found, git_exe);
+        assert!(found.ends_with(Path::new("mingit").join("cmd").join("git.exe")));
+    }
+
+    #[test]
     fn bundled_git_is_not_taken_from_a_random_directory() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("设计同步.exe");
@@ -785,7 +842,7 @@ mod tests {
         fs::create_dir_all(&remote).unwrap();
         fs::create_dir_all(&local).unwrap();
         let git = Git::new(
-            PathBuf::from("/usr/bin/git"),
+            resolve_git(Path::new(env!("CARGO_MANIFEST_DIR")), None).unwrap(),
             dir.path().join("logs"),
             PathCanon::new(),
             Some(path_str(&dir.path().join("share-root"))),

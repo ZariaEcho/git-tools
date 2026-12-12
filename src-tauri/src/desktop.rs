@@ -1,15 +1,19 @@
+use crate::config;
 use crate::configstore::{self, SavedProject, Store};
 use crate::conflict;
 use crate::error::AppError;
 use crate::git::Git;
 use crate::guard;
+use crate::link;
+use crate::odscan;
+use crate::pairing;
 use crate::pathcanon::{path_str, PathCanon};
+use crate::sharescan;
 use crate::slug;
 use crate::status::{self, Signals};
 use crate::text;
 use crate::workflow::{self, Flow, Project};
 use serde::Serialize;
-use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -171,7 +175,10 @@ pub struct Host {
 impl Host {
     pub fn boot() -> Self {
         let store = Store::new(configstore::config_dir());
-        let root = configstore::read_share_root(&store.load_config());
+        let root = load_cfg(&store)
+            .ok()
+            .and_then(|cfg| cfg.data.share_root)
+            .unwrap_or_default();
         let log_dir = configstore::local_data_dir().join("logs");
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("odgit"));
         let share = if root.is_empty() { None } else { Some(root) };
@@ -193,7 +200,7 @@ impl Host {
 pub fn home_view(git: &Git, store: &Store, git_ok: bool) -> HomeView {
     sync_root(git, store);
     let root = git.share_root().unwrap_or_default();
-    let projects = prepare_projects(git, &store.load_config());
+    let projects = loaded_projects(git, store);
     let mut rows = Vec::new();
     for saved in projects {
         let project = to_project(&saved, &root);
@@ -453,44 +460,126 @@ pub fn preview_html(
 }
 
 pub fn scan_view(git: &Git, store: &Store) -> ScanView {
-    sync_root(git, store);
-    let doc = store.load_config();
-    let root = git.share_root().unwrap_or_default();
-    let projects = prepare_projects(git, &doc);
-    let mut suggestions = Vec::new();
-    let mut used_local = Vec::new();
-    for project in &projects {
-        if inside_root(git, &project.local_path, &root) {
-            continue;
-        }
-        suggestions.push(SuggestionView {
-            local_path: project.local_path.clone(),
-            remote_path: project.remote_path.clone(),
-            local_title: project.name.clone(),
-            remote_title: read_title(Path::new(&project.remote_path)),
-            reason: text::REASON_CONFIG.to_string(),
-            linked: true,
-            project_id: project.project_id.clone(),
-        });
-        used_local.push(project.local_path.clone());
+    let Ok(cfg) = load_cfg(store) else {
+        return ScanView {
+            share_root: String::new(),
+            notice: text::NOT_THIS_TIME.to_string(),
+            suggestions: Vec::new(),
+            locals: Vec::new(),
+            remotes: Vec::new(),
+        };
+    };
+    let root = cfg.data.share_root.clone().unwrap_or_default();
+    if root.is_empty() {
+        git.set_share_root(None);
+    } else {
+        git.set_share_root(Some(root.clone()));
     }
-    let mut locals = Vec::new();
-    for path in configstore::read_added(&doc) {
-        if inside_root(git, &path, &root) {
-            continue;
+    let appdata = appdata_for(store);
+    let added: Vec<PathBuf> = cfg.data.added_folders.iter().map(PathBuf::from).collect();
+    let linked: Vec<PathBuf> = cfg
+        .data
+        .projects
+        .iter()
+        .map(|item| PathBuf::from(&item.local_path))
+        .collect();
+    let found = odscan::find_local(&odscan::OdScan {
+        appdata: &appdata,
+        added: &added,
+        linked: &linked,
+        canon: git.canon(),
+        share_root: &root,
+    });
+    let mut remote_paths = Vec::new();
+    let mut remote_notice = String::new();
+    if !root.is_empty() {
+        match sharescan::find_projects(git, Path::new(&root)) {
+            Ok(paths) => remote_paths = paths,
+            Err(err) => remote_notice = err.message,
         }
-        if used_local.iter().any(|have| git.canon().same(have, &path)) {
-            continue;
-        }
-        locals.push(FolderView {
-            title: read_title(Path::new(&path)),
+    }
+    let locals_cand: Vec<pairing::LocalCand> = found
+        .paths
+        .iter()
+        .map(|path| pairing::LocalCand {
+            path: path_str(path),
+            title: pairing::read_title(path),
+            name: file_name(path),
+            marker_remote: config::read_marker(path).map(|marker| marker.remote_path),
+        })
+        .collect();
+    let remotes_cand: Vec<pairing::RemoteCand> = remote_paths
+        .iter()
+        .map(|path| pairing::RemoteCand {
+            path: path_str(path),
+            title: pairing::read_title(path),
+            name: file_name(path),
+        })
+        .collect();
+    let existing: Vec<pairing::ExistingPair> = cfg
+        .data
+        .projects
+        .iter()
+        .map(|item| pairing::ExistingPair {
+            local: item.local_path.clone(),
+            remote: item.remote_path.clone(),
+        })
+        .collect();
+    let matched = pairing::suggest(&locals_cand, &remotes_cand, &existing);
+    let suggestions: Vec<SuggestionView> = matched
+        .suggestions
+        .into_iter()
+        .map(|item| {
+            let project_id = cfg
+                .data
+                .projects
+                .iter()
+                .find(|saved| {
+                    git.canon().same(&saved.local_path, &item.local)
+                        && git.canon().same(&saved.remote_path, &item.remote)
+                })
+                .map(|saved| saved.project_id.clone())
+                .or_else(|| {
+                    config::read_marker(Path::new(&item.local)).map(|marker| marker.project_id)
+                })
+                .unwrap_or_default();
+            SuggestionView {
+                local_title: title_or_name(&item.local),
+                remote_title: title_or_name(&item.remote),
+                local_path: item.local,
+                remote_path: item.remote,
+                reason: item.reason,
+                linked: item.linked,
+                project_id,
+            }
+        })
+        .collect();
+    let locals: Vec<FolderView> = matched
+        .unmatched_local
+        .into_iter()
+        .map(|path| FolderView {
+            title: title_or_name(&path),
             path,
-        });
-    }
+        })
+        .collect();
+    let remotes: Vec<FolderView> = matched
+        .unmatched_remote
+        .into_iter()
+        .map(|path| FolderView {
+            title: title_or_name(&path),
+            path,
+        })
+        .collect();
     let notice = if root.is_empty() {
         text::NEED_SHARE_ROOT.to_string()
+    } else if !remote_notice.is_empty() {
+        remote_notice
     } else if suggestions.is_empty() && locals.is_empty() {
-        text::NO_AUTO_LOCAL.to_string()
+        if found.hint.is_empty() {
+            text::NO_AUTO_LOCAL.to_string()
+        } else {
+            found.hint
+        }
     } else {
         String::new()
     };
@@ -499,34 +588,35 @@ pub fn scan_view(git: &Git, store: &Store) -> ScanView {
         notice,
         suggestions,
         locals,
-        remotes: Vec::new(),
+        remotes,
     }
 }
 
 pub fn add_local_folder(git: &Git, store: &Store, raw: &str) -> Result<ScanView, AppError> {
-    sync_root(git, store);
+    let mut cfg = load_cfg(store)?;
+    let root = cfg.data.share_root.clone().unwrap_or_default();
+    if root.is_empty() {
+        git.set_share_root(None);
+    } else {
+        git.set_share_root(Some(root.clone()));
+    }
     let typed = raw.trim();
     if typed.is_empty() || !Path::new(typed).is_dir() {
         return Err(AppError::new(text::FOLDER_UNREADABLE));
     }
-    let root = git.share_root().unwrap_or_default();
     if inside_root(git, typed, &root) {
         return Err(AppError::new(text::BLOCK_TITLE));
     }
     let canonical = git.canon().remote_url(typed);
-    let mut doc = store.load_config();
-    if !doc.is_object() {
-        doc = Value::Object(Map::new());
+    if !cfg
+        .data
+        .added_folders
+        .iter()
+        .any(|have| git.canon().same(have, &canonical))
+    {
+        cfg.data.added_folders.push(canonical);
+        cfg.save()?;
     }
-    let mut locals = configstore::read_added(&doc);
-    if !locals.iter().any(|have| git.canon().same(have, &canonical)) {
-        locals.push(canonical);
-    }
-    let obj = doc
-        .as_object_mut()
-        .ok_or_else(|| AppError::new(text::NOT_THIS_TIME))?;
-    obj.insert("addedLocals".to_string(), serde_json::json!(locals));
-    store.save_config(&doc)?;
     Ok(scan_view(git, store))
 }
 
@@ -554,8 +644,8 @@ pub fn link_pair(
     if !git.canon().is_inside(remote, &root) {
         return Err(AppError::new(text::OUTSIDE_ROOT));
     }
-    let projects = prepare_projects(git, &store.load_config());
-    if let Some(found) = projects.iter().find(|item| {
+    let mut cfg = load_cfg(store)?;
+    if let Some(found) = cfg.data.projects.iter().find(|item| {
         git.canon().same(&item.local_path, local) && git.canon().same(&item.remote_path, remote)
     }) {
         return Ok(LinkDone::Linked {
@@ -565,7 +655,19 @@ pub fn link_pair(
     if !Path::new(local).is_dir() || !Path::new(remote).is_dir() {
         return Err(AppError::new(text::FOLDER_UNREADABLE));
     }
-    link_repository(local, remote)
+    let linked = link::confirm(
+        git,
+        git.canon(),
+        &mut cfg,
+        Path::new(local),
+        Path::new(remote),
+        &root,
+        &account_name(),
+        &person_name(),
+    )?;
+    Ok(LinkDone::Linked {
+        project_id: linked.project_id,
+    })
 }
 
 pub fn set_share_root(git: &Git, store: &Store, raw: &str) -> Result<(), AppError> {
@@ -573,41 +675,8 @@ pub fn set_share_root(git: &Git, store: &Store, raw: &str) -> Result<(), AppErro
     if typed.is_empty() || !Path::new(typed).is_dir() {
         return Err(AppError::new(text::ROOT_UNREADABLE));
     }
-    fs::read_dir(typed).map_err(|_| AppError::new(text::ROOT_UNREADABLE))?;
-    let canonical = git.canon().remote_url(typed);
-    if canonical.is_empty() {
-        return Err(AppError::new(text::ROOT_UNREADABLE));
-    }
-    let marker = Path::new(typed).join(".od-git-team.json");
-    if marker.is_file() {
-        let text = fs::read_to_string(&marker).map_err(|_| AppError::new(text::ROOT_MISMATCH))?;
-        let recorded =
-            configstore::team_root(&text).ok_or_else(|| AppError::new(text::ROOT_MISMATCH))?;
-        if !git.canon().same(&recorded, &canonical) {
-            return Err(AppError::new(text::ROOT_MISMATCH));
-        }
-    } else {
-        let body = serde_json::json!({ "version": 1, "shareRoot": canonical });
-        let pretty = serde_json::to_string_pretty(&body)
-            .map_err(|err| AppError::with_detail(text::NOT_THIS_TIME, err.to_string()))?;
-        fs::write(&marker, format!("{pretty}\n"))
-            .map_err(|err| AppError::with_detail(text::ROOT_UNREADABLE, err.to_string()))?;
-    }
-    let mut doc = store.load_config();
-    if !doc.is_object() {
-        doc = Value::Object(Map::new());
-    }
-    let obj = doc
-        .as_object_mut()
-        .ok_or_else(|| AppError::new(text::NOT_THIS_TIME))?;
-    if !obj.contains_key("version") {
-        obj.insert("version".to_string(), serde_json::json!(1));
-    }
-    obj.insert("shareRoot".to_string(), serde_json::json!(canonical));
-    if obj.contains_key("share_root") {
-        obj.insert("share_root".to_string(), serde_json::json!(canonical));
-    }
-    store.save_config(&doc)?;
+    let mut cfg = load_cfg(store)?;
+    let canonical = config::set_share_root(&mut cfg, git.canon(), Path::new(typed))?;
     git.set_share_root(Some(canonical));
     Ok(())
 }
@@ -770,10 +839,6 @@ pub fn person_name() -> String {
         }
     }
     display_from_system().unwrap_or_else(account_name)
-}
-
-fn link_repository(_local: &str, _remote: &str) -> Result<LinkDone, AppError> {
-    Err(AppError::new(text::NOT_THIS_TIME))
 }
 
 fn row_state(git: &Git, git_ok: bool, project: &Project) -> (&'static str, &'static str) {
@@ -977,7 +1042,7 @@ fn block_for_paths(
     remote: &str,
 ) -> BlockView {
     let root = git.share_root().unwrap_or_default();
-    let projects = prepare_projects(git, &store.load_config());
+    let projects = loaded_projects(git, store);
     let paired = paired_workspace(git, &projects, blocked, remote, &root);
     let extra = share_extra(git, git_ok, Path::new(remote));
     let project_id = projects
@@ -1035,32 +1100,40 @@ fn share_extra(git: &Git, git_ok: bool, remote: &Path) -> Vec<String> {
     }
 }
 
-fn prepare_projects(git: &Git, doc: &Value) -> Vec<SavedProject> {
-    let mut projects = configstore::read_projects(doc);
-    for local in configstore::read_added(doc) {
-        let Some(marker) = configstore::read_marker(Path::new(&local)) else {
+fn prepare_projects(git: &Git, doc: &config::ConfigFile) -> Vec<SavedProject> {
+    let mut projects: Vec<SavedProject> = doc
+        .projects
+        .iter()
+        .map(|record| SavedProject {
+            project_id: record.project_id.clone(),
+            name: String::new(),
+            local_path: record.local_path.clone(),
+            remote_path: record.remote_path.clone(),
+            visible_branch: record.visible_branch.clone(),
+            user_branch: record.user_branch.clone(),
+            display_name: String::new(),
+        })
+        .collect();
+    for local in &doc.added_folders {
+        let Some(marker) = config::read_marker(Path::new(local)) else {
             continue;
         };
         let known = projects.iter().any(|item| {
-            item.project_id == marker.project_id
-                || git.canon().same(&item.local_path, &marker.local_path)
+            item.project_id == marker.project_id || git.canon().same(&item.local_path, local)
         });
         if !known {
-            projects.push(marker);
+            projects.push(SavedProject {
+                project_id: marker.project_id,
+                name: String::new(),
+                local_path: local.clone(),
+                remote_path: marker.remote_path,
+                visible_branch: marker.visible_branch,
+                user_branch: marker.user_branch,
+                display_name: String::new(),
+            });
         }
     }
     for project in &mut projects {
-        if let Some(marker) = configstore::read_marker(Path::new(&project.local_path)) {
-            if project.user_branch.is_empty() {
-                project.user_branch = marker.user_branch;
-            }
-            if project.display_name.is_empty() {
-                project.display_name = marker.display_name;
-            }
-            if project.name.is_empty() {
-                project.name = marker.name;
-            }
-        }
         if project.user_branch.is_empty() {
             project.user_branch = slug::user_branch(&account_name());
         }
@@ -1071,7 +1144,7 @@ fn prepare_projects(git: &Git, doc: &Value) -> Vec<SavedProject> {
             project.display_name = person_name();
         }
         if project.name.is_empty() {
-            project.name = read_title(Path::new(&project.local_path));
+            project.name = title_or_name(&project.local_path);
         }
     }
     projects
@@ -1098,7 +1171,7 @@ fn to_project(saved: &SavedProject, share_root: &str) -> Project {
 
 fn load_pair(git: &Git, store: &Store, id: &str) -> Result<(SavedProject, Project), AppError> {
     sync_root(git, store);
-    let saved = prepare_projects(git, &store.load_config())
+    let saved = loaded_projects(git, store)
         .into_iter()
         .find(|item| item.project_id == id)
         .ok_or_else(|| AppError::new(text::NOT_THIS_TIME))?;
@@ -1107,13 +1180,47 @@ fn load_pair(git: &Git, store: &Store, id: &str) -> Result<(SavedProject, Projec
     Ok((saved, project))
 }
 
+fn load_cfg(store: &Store) -> Result<config::Store, AppError> {
+    config::Store::load(&store.config_path())
+}
+
+fn loaded_projects(git: &Git, store: &Store) -> Vec<SavedProject> {
+    match load_cfg(store) {
+        Ok(cfg) => prepare_projects(git, &cfg.data),
+        Err(_) => Vec::new(),
+    }
+}
+
 fn sync_root(git: &Git, store: &Store) {
-    let root = configstore::read_share_root(&store.load_config());
+    let root = load_cfg(store)
+        .ok()
+        .and_then(|cfg| cfg.data.share_root)
+        .unwrap_or_default();
     if root.is_empty() {
         git.set_share_root(None);
     } else {
         git.set_share_root(Some(root));
     }
+}
+
+fn appdata_for(store: &Store) -> PathBuf {
+    if let Ok(value) = std::env::var("APPDATA") {
+        let appdata = PathBuf::from(value.trim());
+        if !value.trim().is_empty() && store.dir.starts_with(&appdata) {
+            return appdata;
+        }
+    }
+    store.dir.clone()
+}
+
+fn title_or_name(path: &str) -> String {
+    pairing::read_title(Path::new(path)).unwrap_or_else(|| file_name(Path::new(path)))
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 fn path_blocked(git: &Git, project: &Project) -> bool {
@@ -1230,47 +1337,6 @@ fn is_html_name(path: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn read_title(dir: &Path) -> String {
-    if let Some(title) = design_title(dir) {
-        return title;
-    }
-    if let Some(title) = html_title(dir) {
-        return title;
-    }
-    dir.file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-fn design_title(dir: &Path) -> Option<String> {
-    let text = fs::read_to_string(dir.join("DESIGN.md")).ok()?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix("# ") else {
-            continue;
-        };
-        let title = rest.trim();
-        if !title.is_empty() {
-            return Some(title.to_string());
-        }
-    }
-    None
-}
-
-fn html_title(dir: &Path) -> Option<String> {
-    let text = fs::read_to_string(dir.join("index.html")).ok()?;
-    let lower = text.to_lowercase();
-    let start = lower.find("<title")?;
-    let from = lower[start..].find('>')? + start + 1;
-    let end = lower[from..].find("</title>")? + from;
-    let title = text[from..end].trim();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title.to_string())
-    }
-}
-
 #[cfg(windows)]
 fn open_command(path: &Path) -> Command {
     let mut cmd = Command::new("explorer");
@@ -1325,7 +1391,7 @@ fn display_from_system() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     fn git_at(dir: &Path, root: Option<String>) -> Git {
         Git::new(
@@ -1420,7 +1486,6 @@ mod tests {
         set_share_root(&git, &store, &path_str(&share)).unwrap();
         let saved: Value =
             serde_json::from_str(&fs::read_to_string(store.config_path()).unwrap()).unwrap();
-        assert_eq!(saved["custom"], true);
         assert_eq!(saved["shareRoot"], path_str(&share));
         let marker = fs::read_to_string(share.join(".od-git-team.json")).unwrap();
         assert!(marker.contains("\"version\": 1"), "{marker}");
@@ -1439,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn link_checks_paths_and_does_not_create_git() {
+    fn link_refuses_bad_paths_then_connects_a_pair() {
         let tmp = tempfile::tempdir().unwrap();
         let share = tmp.path().join("nas");
         let remote = share.join("brand");
@@ -1463,17 +1528,28 @@ mod tests {
         }
         let err = link_pair(&git, &store, &path_str(&local), &path_str(&outside)).unwrap_err();
         assert_eq!(err.message, text::OUTSIDE_ROOT);
-        let err = link_pair(&git, &store, &path_str(&local), &path_str(&remote)).unwrap_err();
-        assert_eq!(err.message, text::NOT_THIS_TIME);
-        assert!(!local.join(".git").exists());
-        assert!(!remote.join(".git").exists());
         let err = add_local_folder(&git, &store, &path_str(&remote)).unwrap_err();
         assert_eq!(err.message, text::BLOCK_TITLE);
         let scan = add_local_folder(&git, &store, &path_str(&local)).unwrap();
         assert_eq!(scan.locals.len(), 1);
         assert!(!local.join(".git").exists());
-        let again = add_local_folder(&git, &store, &path_str(&local)).unwrap();
-        assert_eq!(again.locals.len(), 1);
+        assert!(!remote.join(".git").exists());
+        let again_scan = add_local_folder(&git, &store, &path_str(&local)).unwrap();
+        assert_eq!(again_scan.locals.len(), 1);
+        fs::write(local.join("index.html"), "<title>品牌站</title>\n").unwrap();
+        fs::write(remote.join("index.html"), "<title>品牌站</title>\n").unwrap();
+        let linked = link_pair(&git, &store, &path_str(&local), &path_str(&remote)).unwrap();
+        let LinkDone::Linked { project_id } = linked else {
+            panic!("expected a linked project");
+        };
+        assert!(!project_id.is_empty());
+        assert!(local.join(".git").exists());
+        assert!(remote.join(".git").exists());
+        let again = link_pair(&git, &store, &path_str(&local), &path_str(&remote)).unwrap();
+        let LinkDone::Linked { project_id: second } = again else {
+            panic!("expected the same project");
+        };
+        assert_eq!(second, project_id);
     }
 
     #[test]
@@ -1532,6 +1608,7 @@ mod tests {
         let local = tmp.path().join("workspace");
         fs::create_dir_all(&remote).unwrap();
         fs::create_dir_all(&local).unwrap();
+        fs::write(remote.join("index.html"), "<title>品牌站</title>\n").unwrap();
         fs::write(local.join("DESIGN.md"), "# 品牌站\n\n正文\n").unwrap();
         fs::write(
             local.join(".od-git.json"),
@@ -1550,8 +1627,8 @@ mod tests {
         add_local_folder(&git, &store, &path_str(&local)).unwrap();
         let scan = scan_view(&git, &store);
         assert_eq!(scan.suggestions.len(), 1);
-        assert_eq!(scan.suggestions[0].reason, text::REASON_CONFIG);
-        assert!(scan.suggestions[0].linked);
+        assert_eq!(scan.suggestions[0].reason, text::REASON_MARKER);
+        assert!(!scan.suggestions[0].linked);
         assert_eq!(scan.suggestions[0].local_title, "品牌站");
         assert!(scan.locals.is_empty());
         assert!(!local.join(".git").exists());
