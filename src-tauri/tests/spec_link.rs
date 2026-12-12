@@ -6,11 +6,11 @@ use odgit::pathcanon::{path_str, PathCanon};
 use odgit::sharescan;
 use odgit::text;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn git(root: &Path, share_root: &Path) -> Git {
     Git::new(
-        PathBuf::from("/usr/bin/git"),
+        odgit::git::resolve_git(Path::new(env!("CARGO_MANIFEST_DIR")), None).unwrap(),
         root.join("logs"),
         PathCanon::new(),
         Some(path_str(share_root)),
