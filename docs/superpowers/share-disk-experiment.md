@@ -1,6 +1,6 @@
 # 共享磁盘试验
 
-两台 Windows 电脑都能读写同一个空文件夹。不要把路径指到正在使用的正式项目。下面用 `\\nas\设计\odgit-试验` 作占位，换成你自己的 UNC。
+两台 Windows 电脑都能读写同一个空文件夹。不要把路径指到正在使用的正式项目。甲乙已经通过的共享根目录是 `\\192.168.0.111\共享磁盘`，试验项目在它下面的 `odgit-试验`。下面的命令仍把路径写成参数，后续在这两台电脑上继续时用这个根目录。
 
 Git 只从 `odgit-experiment` 里的那一个模块调用。脚本不读取 PATH 上的 git。`-GitExe` 指向 MinGit 的 `cmd\git.exe`。可以从 [MinGit 2.47.1 64-bit](https://github.com/git-for-windows/git/releases/download/v2.47.1.windows.1/MinGit-2.47.1-64-bit.zip) 解压得到。
 
