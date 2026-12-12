@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ pub struct Git {
     share_root: Mutex<Option<String>>,
     timeout: Duration,
     last: Mutex<Option<LastGit>>,
+    assume_foreign_owner: AtomicBool,
 }
 
 impl Git {
@@ -49,7 +51,13 @@ impl Git {
             share_root: Mutex::new(share_root),
             timeout: Duration::from_secs(180),
             last: Mutex::new(None),
+            assume_foreign_owner: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(test)]
+    fn set_assume_foreign_owner(&self, yes: bool) {
+        self.assume_foreign_owner.store(yes, Ordering::Relaxed);
     }
 
     pub fn set_share_root(&self, root: Option<String>) {
@@ -388,11 +396,50 @@ impl Git {
             }
         }
         reject_dangerous(args)?;
-        self.run_raw(repo, args)
+        self.execute(repo, args, true)
     }
 
     fn run_raw(&self, repo: &Path, args: &[&str]) -> Result<GitOutput, AppError> {
+        self.execute(repo, args, true)
+    }
+
+    fn execute(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        protect_remote: bool,
+    ) -> Result<GitOutput, AppError> {
         reject_dangerous(args)?;
+        if protect_remote && spawns_remote_transport(args) {
+            self.install_transport_safe(repo)?;
+        }
+        self.spawn(repo, args)
+    }
+
+    fn install_transport_safe(&self, repo: &Path) -> Result<(), AppError> {
+        if !repo.join(".git").exists() {
+            return Ok(());
+        }
+        let receive = self.transport_program("receive-pack");
+        let upload = self.transport_program("upload-pack");
+        for (key, value) in [
+            ("remote.origin.receivepack", receive.as_str()),
+            ("remote.origin.uploadpack", upload.as_str()),
+        ] {
+            let out = self.execute(repo, &["config", "--local", key, value], false)?;
+            if out.code != 0 {
+                return Err(AppError::with_detail(text::UNREADABLE, out.stderr_str()));
+            }
+        }
+        Ok(())
+    }
+
+    fn transport_program(&self, service: &str) -> String {
+        let bin = path_str(&self.bin).replace('\\', "/");
+        format!("\"{bin}\" -c safe.directory=* {service}")
+    }
+
+    fn spawn(&self, repo: &Path, args: &[&str]) -> Result<GitOutput, AppError> {
         let display = format!("git -C {} {}", path_str(repo), args.join(" "));
         let mut cmd = Command::new(&self.bin);
         cmd.arg("-c")
@@ -421,6 +468,9 @@ impl Git {
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE");
+        if self.assume_foreign_owner.load(Ordering::Relaxed) {
+            cmd.env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1");
+        }
 
         let mut child = cmd
             .spawn()
@@ -547,6 +597,13 @@ pub fn resolve_bundled_git(exe: &Path, resource_dir: Option<&Path>) -> Result<Pa
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn spawns_remote_transport(args: &[&str]) -> bool {
+    matches!(
+        args.first().copied(),
+        Some("fetch") | Some("push") | Some("ls-remote") | Some("pull")
+    )
 }
 
 fn reject_dangerous(args: &[&str]) -> Result<(), AppError> {
@@ -718,5 +775,90 @@ mod tests {
             .unwrap_err();
         assert!(!marker.exists());
         assert!(err.message.contains("不能在这里改"));
+    }
+
+    #[test]
+    fn foreign_owner_push_fails_then_transport_safe_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("share-root").join("trial");
+        let local = dir.path().join("local");
+        fs::create_dir_all(&remote).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        let git = Git::new(
+            PathBuf::from("/usr/bin/git"),
+            dir.path().join("logs"),
+            PathCanon::new(),
+            Some(path_str(&dir.path().join("share-root"))),
+        );
+        fs::write(remote.join("page.html"), "v1\n").unwrap();
+        git.bootstrap_share(
+            &remote,
+            &["page.html".into()],
+            text::BOOTSTRAP_MESSAGE,
+            "Link",
+            "link@local",
+        )
+        .unwrap();
+        git.config_set(&remote, "receive.denyCurrentBranch", "updateInstead")
+            .unwrap();
+        git.init_local(&local).unwrap();
+        let url = git.canon().remote_url(&path_str(&remote));
+        assert_eq!(git.remote_add(&local, &url).unwrap().code, 0);
+        assert_eq!(
+            git.execute(&local, &["fetch", "origin"], false)
+                .unwrap()
+                .code,
+            0
+        );
+        let sha = git.rev_parse(&local, "origin/main").unwrap().stdout_str();
+        assert_eq!(
+            git.update_ref(&local, "refs/heads/users/link", &sha)
+                .unwrap()
+                .code,
+            0
+        );
+        assert_eq!(
+            git.symbolic_ref(&local, "HEAD", "refs/heads/users/link")
+                .unwrap()
+                .code,
+            0
+        );
+        assert_eq!(git.read_tree(&local, "HEAD").unwrap().code, 0);
+        fs::write(local.join("page.html"), "v2\n").unwrap();
+        git.ensure_identity(&local, "Link", "link@local").unwrap();
+        assert_eq!(git.add(&local, &["page.html".into()]).unwrap().code, 0);
+        assert_eq!(git.commit(&local, "link edit").unwrap().code, 0);
+
+        git.set_assume_foreign_owner(true);
+        let failed = git
+            .execute(&local, &["push", "-u", "origin", "users/link"], false)
+            .unwrap();
+        eprintln!("fail {}", failed.stderr_str());
+        assert_eq!(failed.code, 128, "{}", failed.stderr_str());
+        assert!(
+            failed.stderr_str().contains("dubious ownership"),
+            "{}",
+            failed.stderr_str()
+        );
+        assert!(
+            git.rev_parse(&remote, "refs/heads/users/link")
+                .unwrap()
+                .code
+                != 0
+        );
+
+        let passed = git.push(&local, "users/link", true).unwrap();
+        eprintln!("pass {}", passed.code);
+        assert_eq!(passed.code, 0, "{}", passed.stderr_str());
+        assert_eq!(
+            git.rev_parse(&remote, "refs/heads/users/link")
+                .unwrap()
+                .code,
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(remote.join("page.html")).unwrap(),
+            "v1\n"
+        );
     }
 }

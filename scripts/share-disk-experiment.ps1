@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$ShareUnc,
     [Parameter(Mandatory = $true)][ValidateSet("jia", "yi")][string]$Role,
     [Parameter(Mandatory = $true)][ValidateSet("setup", "see-old", "handover", "see-new", "prepare", "second", "conflict", "direct-edit")][string]$Phase,
