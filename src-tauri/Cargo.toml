@@ -1,0 +1,25 @@
+[package]
+name = "odgit"
+version = "0.1.0"
+edition = "2021"
+description = "设计同步"
+publish = false
+
+[lib]
+name = "odgit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "odgit-experiment"
+path = "src/bin/odgit-experiment.rs"
+
+[[bin]]
+name = "comment-lint"
+path = "src/bin/comment-lint.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "=3.14.0"
