@@ -150,6 +150,12 @@ impl Git {
         )
     }
 
+    pub fn merge_base(&self, repo: &Path, left: &str, right: &str) -> Result<GitOutput, AppError> {
+        check_rev(left)?;
+        check_rev(right)?;
+        self.run(repo, &["merge-base", left, right], Policy::Read)
+    }
+
     pub fn git_path(&self, repo: &Path, name: &str) -> Result<PathBuf, AppError> {
         if name.contains("..") || name.starts_with('-') {
             return Err(AppError::new(text::NOT_THIS_TIME));
