@@ -240,6 +240,7 @@ fn share_scan_stops_at_depth_and_outside_links() {
     let outside = tmp.path().join("outside");
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("index.html"), "<title>外</title>").unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, root.join("jump")).unwrap();
     let git = git(tmp.path(), &root);
     let found = sharescan::find_projects(&git, &root).unwrap();
