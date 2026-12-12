@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
 pub struct PathCanon {
@@ -57,7 +58,12 @@ impl PathCanon {
     }
 
     pub fn remote_url(&self, path: &str) -> String {
-        self.key(path)
+        let key = self.key(path);
+        if key.starts_with("\\\\") {
+            let body = key.trim_start_matches('\\').replace('\\', "/");
+            return format!("//{body}");
+        }
+        key
     }
 
     pub fn key(&self, raw: &str) -> String {
@@ -88,6 +94,33 @@ impl PathCanon {
 
 pub fn path_str(path: &Path) -> String {
     path.to_string_lossy().to_string()
+}
+
+pub fn directory_spellings(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let push = |out: &mut Vec<String>, value: String| {
+        if !value.is_empty() && !out.iter().any(|have| have == &value) {
+            out.push(value);
+        }
+    };
+    let text = raw.trim().trim_matches('"');
+    push(&mut out, text.to_string());
+    if text.starts_with("\\\\") || text.starts_with("//") {
+        let body = text.trim_start_matches(['\\', '/']).replace('\\', "/");
+        push(&mut out, format!("//{body}"));
+        push(&mut out, format!(r"\\{}", body.replace('/', "\\")));
+        push(&mut out, format!(r"\\?\UNC\{}", body.replace('/', "\\")));
+    }
+    out
+}
+
+pub fn first_readable_dir(raw: &str) -> Option<PathBuf> {
+    for spelling in directory_spellings(raw) {
+        if fs::read_dir(&spelling).is_ok() {
+            return Some(PathBuf::from(spelling));
+        }
+    }
+    None
 }
 
 fn strip_verbatim(s: &str) -> String {
@@ -315,6 +348,39 @@ mod tests {
         assert!(c.same(r"\\nas\设计\品牌站\", r"\\nas\设计\品牌站"));
         assert!(c.same(r"\\nas\设计\.\品牌站", r"\\nas\设计\品牌站"));
         assert!(c.same(r"\\?\UNC\nas\设计\品牌站", r"\\nas\设计\品牌站"));
+    }
+
+    #[test]
+    fn share_unc_contains_the_backup_folder() {
+        let c = PathCanon::new();
+        let root = r"\\192.168.0.111\共享磁盘";
+        let remote = r"\\192.168.0.111\共享磁盘\不隐-工作区备份-2026-11-22-1116";
+        assert!(c.is_inside(remote, root));
+        assert_eq!(
+            c.remote_url(remote),
+            "//192.168.0.111/共享磁盘/不隐-工作区备份-2026-11-22-1116"
+        );
+        let spells = directory_spellings(root);
+        assert!(spells
+            .iter()
+            .any(|item| item == r"\\192.168.0.111\共享磁盘"));
+        assert!(spells.iter().any(|item| item == "//192.168.0.111/共享磁盘"));
+        assert!(spells
+            .iter()
+            .any(|item| item == r"\\?\UNC\192.168.0.111\共享磁盘"));
+        assert!(c.same(
+            r"//192.168.0.111/共享磁盘/不隐-工作区备份-2026-11-22-1116",
+            remote
+        ));
+        assert!(c.same(
+            r"\\?\UNC\192.168.0.111\共享磁盘\不隐-工作区备份-2026-11-22-1116",
+            remote
+        ));
+        assert!(c.is_inside(
+            r"\\?\UNC\192.168.0.111\共享磁盘\不隐-工作区备份-2026-11-22-1116",
+            r"//192.168.0.111/共享磁盘/"
+        ));
+        assert!(!c.key(root).is_empty());
     }
 
     #[test]

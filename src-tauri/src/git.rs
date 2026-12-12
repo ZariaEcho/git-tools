@@ -31,6 +31,7 @@ pub struct Git {
     timeout: Duration,
     last: Mutex<Option<LastGit>>,
     assume_foreign_owner: AtomicBool,
+    explicit_safe: AtomicBool,
 }
 
 impl Git {
@@ -52,12 +53,18 @@ impl Git {
             timeout: Duration::from_secs(180),
             last: Mutex::new(None),
             assume_foreign_owner: AtomicBool::new(false),
+            explicit_safe: AtomicBool::new(true),
         }
     }
 
     #[cfg(test)]
     fn set_assume_foreign_owner(&self, yes: bool) {
         self.assume_foreign_owner.store(yes, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn set_explicit_safe(&self, yes: bool) {
+        self.explicit_safe.store(yes, Ordering::Relaxed);
     }
 
     pub fn set_share_root(&self, root: Option<String>) {
@@ -426,31 +433,57 @@ impl Git {
         if !repo.join(".git").exists() {
             return Ok(());
         }
-        let receive = self.transport_program("receive-pack");
-        let upload = self.transport_program("upload-pack");
+        let origin = self.execute(repo, &["remote", "get-url", "origin"], false)?;
+        let remote = if origin.code == 0 {
+            Some(origin.stdout_str())
+        } else {
+            None
+        };
+        let receive = self.transport_program("receive-pack", remote.as_deref());
+        let upload = self.transport_program("upload-pack", remote.as_deref());
         for (key, value) in [
             ("remote.origin.receivepack", receive.as_str()),
             ("remote.origin.uploadpack", upload.as_str()),
         ] {
             let out = self.execute(repo, &["config", "--local", key, value], false)?;
             if out.code != 0 {
-                return Err(AppError::with_detail(text::UNREADABLE, out.stderr_str()));
+                return Err(share_git_error(repo, &out));
             }
         }
         Ok(())
     }
 
-    fn transport_program(&self, service: &str) -> String {
+    fn transport_program(&self, service: &str, remote: Option<&str>) -> String {
         let bin = path_str(&self.bin).replace('\\', "/");
-        format!("\"{bin}\" -c safe.directory=* {service}")
+        let mut cmd = format!("\"{bin}\"");
+        for arg in self.safe_directory_args(remote.map(Path::new).unwrap_or(Path::new("."))) {
+            cmd.push_str(" -c ");
+            cmd.push_str(&shell_quote(&arg));
+        }
+        cmd.push(' ');
+        cmd.push_str(service);
+        cmd
+    }
+
+    fn safe_directory_args(&self, repo: &Path) -> Vec<String> {
+        let mut values = vec!["*".to_string()];
+        if self.explicit_safe.load(Ordering::Relaxed) {
+            values.extend(explicit_safe_values(repo));
+        }
+        values
+            .into_iter()
+            .map(|value| format!("safe.directory={value}"))
+            .collect()
     }
 
     fn spawn(&self, repo: &Path, args: &[&str]) -> Result<GitOutput, AppError> {
-        let display = format!("git -C {} {}", path_str(repo), args.join(" "));
+        let workdir = git_workdir(repo);
+        let display = format!("git -C {} {}", path_str(&workdir), args.join(" "));
         let mut cmd = Command::new(&self.bin);
+        for arg in self.safe_directory_args(&workdir) {
+            cmd.arg("-c").arg(arg);
+        }
         cmd.arg("-c")
-            .arg("safe.directory=*")
-            .arg("-c")
             .arg("commit.gpgsign=false")
             .arg("-c")
             .arg("core.autocrlf=false")
@@ -459,7 +492,7 @@ impl Git {
             .arg("-c")
             .arg("core.fsmonitor=false")
             .arg("-C")
-            .arg(repo)
+            .arg(&workdir)
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -570,6 +603,69 @@ impl GitOutput {
     pub fn stderr_str(&self) -> String {
         String::from_utf8_lossy(&self.stderr).to_string()
     }
+}
+
+fn git_workdir(repo: &Path) -> PathBuf {
+    let text = path_str(repo);
+    if text.starts_with("\\\\") || text.starts_with("//") {
+        let body = text.trim_start_matches(['\\', '/']).replace('\\', "/");
+        return PathBuf::from(format!("//{body}"));
+    }
+    repo.to_path_buf()
+}
+
+fn explicit_safe_values(repo: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let work = path_str(&git_workdir(repo));
+    if !work.is_empty() && work != "." {
+        out.push(work.clone());
+        if work.starts_with("//") {
+            out.push(format!("%(prefix)/{work}"));
+        }
+    }
+    let original = path_str(repo).replace('\\', "/");
+    if !original.is_empty() && original != work && !out.iter().any(|have| have == &original) {
+        out.push(original);
+    }
+    out
+}
+
+fn shell_quote(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        if ch == '\\' || ch == '"' || ch == '$' || ch == '`' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+pub fn ownership_blocked(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("dubious ownership")
+        || lower.contains("unsafe repository")
+        || lower.contains("non-local directory")
+        || lower.contains("safe.directory")
+}
+
+fn path_spell_blocked(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not a git repository")
+        || lower.contains("no such file or directory")
+        || lower.contains("cannot change to")
+        || lower.contains("unable to access")
+}
+
+pub fn share_git_error(repo: &Path, out: &GitOutput) -> AppError {
+    let reachable = fs::read_dir(repo).is_ok()
+        || crate::pathcanon::first_readable_dir(&path_str(repo)).is_some();
+    if reachable && (ownership_blocked(&out.stderr_str()) || path_spell_blocked(&out.stderr_str()))
+    {
+        return AppError::with_detail(text::NOT_THIS_TIME, out.stderr_str());
+    }
+    AppError::new(text::UNREADABLE)
 }
 
 pub fn resolve_bundled_git(exe: &Path, resource_dir: Option<&Path>) -> Result<PathBuf, AppError> {
@@ -1008,5 +1104,79 @@ mod tests {
             fs::read_to_string(remote.join("page.html")).unwrap(),
             "v1\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reachable_share_is_not_unreadable_when_ownership_blocks_then_explicit_path_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("share-root");
+        let remote = root.join("brand");
+        let local = dir.path().join("local");
+        fs::create_dir_all(&remote).unwrap();
+        fs::create_dir_all(&local).unwrap();
+        fs::write(remote.join("DESIGN.md"), "# 品牌站\n").unwrap();
+        fs::write(local.join("page.html"), "keep-local\n").unwrap();
+        let real = resolve_git(Path::new(env!("CARGO_MANIFEST_DIR")), None).unwrap();
+        let fake = dir.path().join("git");
+        let target = path_str(&remote);
+        let script = format!(
+            "#!/bin/sh\njoined=$(printf '%s\n' \"$@\")\ncase \"$joined\" in\n*\"safe.directory={target}\"*)\n  exec \"{real}\" \"$@\"\n  ;;\nesac\ncase \"$joined\" in\n*status*)\n  printf '%s\n' 'fatal: detected dubious ownership in repository at //192.168.0.111/共享磁盘' >&2\n  printf '%s\n' '//192.168.0.111/共享磁盘 may refer to a non-local directory' >&2\n  exit 128\n  ;;\nesac\nexec \"{real}\" \"$@\"\n",
+            target = target,
+            real = real.display(),
+        );
+        fs::write(&fake, script).unwrap();
+        let mut perm = fs::metadata(&fake).unwrap().permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(&fake, perm).unwrap();
+        let git = Git::new(
+            fake,
+            dir.path().join("logs"),
+            PathCanon::new(),
+            Some(path_str(&root)),
+        );
+        fs::write(remote.join("page.html"), "v1\n").unwrap();
+        git.bootstrap_share(
+            &remote,
+            &["page.html".into(), "DESIGN.md".into()],
+            text::BOOTSTRAP_MESSAGE,
+            "Link",
+            "link@local",
+        )
+        .unwrap();
+        git.set_explicit_safe(false);
+        let failed = git.status(&remote).unwrap();
+        eprintln!("fail {}", failed.stderr_str());
+        assert_eq!(failed.code, 128, "{}", failed.stderr_str());
+        assert!(ownership_blocked(&failed.stderr_str()));
+        assert!(fs::read_dir(&remote).is_ok());
+        let labeled = share_git_error(&remote, &failed);
+        assert_ne!(labeled.message, text::UNREADABLE);
+        git.set_explicit_safe(true);
+        let mut store = crate::config::Store::load(&dir.path().join("config.json")).unwrap();
+        let linked = crate::link::confirm(
+            &git,
+            git.canon(),
+            &mut store,
+            &local,
+            &remote,
+            &path_str(&root),
+            "Link",
+            "Link",
+        )
+        .unwrap();
+        eprintln!("pass {}", linked.user_branch);
+        assert_eq!(linked.user_branch, "users/link");
+        assert_eq!(
+            fs::read_to_string(local.join("page.html")).unwrap(),
+            "keep-local\n"
+        );
+        let values = explicit_safe_values(Path::new(r"\\192.168.0.111\共享磁盘\brand"));
+        assert!(values
+            .iter()
+            .any(|item| item == "//192.168.0.111/共享磁盘/brand"));
+        assert!(values
+            .iter()
+            .any(|item| item == "%(prefix)///192.168.0.111/共享磁盘/brand"));
     }
 }

@@ -7,7 +7,7 @@ use crate::guard;
 use crate::link;
 use crate::odscan;
 use crate::pairing;
-use crate::pathcanon::{path_str, PathCanon};
+use crate::pathcanon::{self, path_str, PathCanon};
 use crate::sharescan;
 use crate::slug;
 use crate::status::{self, Signals};
@@ -468,6 +468,10 @@ pub fn preview_html(
 }
 
 pub fn scan_view(git: &Git, store: &Store) -> ScanView {
+    collect_scan(git, store, true)
+}
+
+fn collect_scan(git: &Git, store: &Store, auto_link: bool) -> ScanView {
     let Ok(cfg) = load_cfg(store) else {
         return ScanView {
             share_root: String::new(),
@@ -533,6 +537,9 @@ pub fn scan_view(git: &Git, store: &Store) -> ScanView {
             remote: item.remote_path.clone(),
         })
         .collect();
+    if auto_link && link_unique_titles(git, store, &locals_cand, &remotes_cand) {
+        return collect_scan(git, store, false);
+    }
     let matched = pairing::suggest(&locals_cand, &remotes_cand, &existing);
     let suggestions: Vec<SuggestionView> = matched
         .suggestions
@@ -600,6 +607,55 @@ pub fn scan_view(git: &Git, store: &Store) -> ScanView {
     }
 }
 
+fn link_unique_titles(
+    git: &Git,
+    store: &Store,
+    locals: &[pairing::LocalCand],
+    remotes: &[pairing::RemoteCand],
+) -> bool {
+    let pairs = pairing::unique_title_pairs(locals, remotes);
+    if pairs.is_empty() {
+        return false;
+    }
+    let Ok(mut cfg) = load_cfg(store) else {
+        return false;
+    };
+    let Some(root) = cfg.data.share_root.clone() else {
+        return false;
+    };
+    if root.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for (local, remote) in pairs {
+        let already = cfg.data.projects.iter().any(|item| {
+            git.canon().same(&item.local_path, &local)
+                && git.canon().same(&item.remote_path, &remote)
+        });
+        if already {
+            continue;
+        }
+        if link::confirm(
+            git,
+            git.canon(),
+            &mut cfg,
+            Path::new(&local),
+            Path::new(&remote),
+            &root,
+            &account_name(),
+            &person_name(),
+        )
+        .is_ok()
+        {
+            changed = true;
+            if let Ok(reloaded) = load_cfg(store) {
+                cfg = reloaded;
+            }
+        }
+    }
+    changed
+}
+
 pub fn add_local_folder(git: &Git, store: &Store, raw: &str) -> Result<ScanView, AppError> {
     let mut cfg = load_cfg(store)?;
     let root = cfg.data.share_root.clone().unwrap_or_default();
@@ -660,15 +716,18 @@ pub fn link_pair(
             project_id: found.project_id.clone(),
         });
     }
-    if !Path::new(local).is_dir() || !Path::new(remote).is_dir() {
+    let Some(local_dir) = pathcanon::first_readable_dir(local) else {
         return Err(AppError::new(text::FOLDER_UNREADABLE));
-    }
+    };
+    let Some(remote_dir) = pathcanon::first_readable_dir(remote) else {
+        return Err(AppError::new(text::FOLDER_UNREADABLE));
+    };
     let linked = link::confirm(
         git,
         git.canon(),
         &mut cfg,
-        Path::new(local),
-        Path::new(remote),
+        &local_dir,
+        &remote_dir,
         &root,
         &account_name(),
         &person_name(),
@@ -680,11 +739,11 @@ pub fn link_pair(
 
 pub fn set_share_root(git: &Git, store: &Store, raw: &str) -> Result<(), AppError> {
     let typed = raw.trim();
-    if typed.is_empty() || !Path::new(typed).is_dir() {
+    let Some(opened) = pathcanon::first_readable_dir(typed) else {
         return Err(AppError::new(text::ROOT_UNREADABLE));
-    }
+    };
     let mut cfg = load_cfg(store)?;
-    let canonical = config::set_share_root(&mut cfg, git.canon(), Path::new(typed))?;
+    let canonical = config::set_share_root(&mut cfg, git.canon(), &opened)?;
     git.set_share_root(Some(canonical));
     Ok(())
 }
@@ -1616,7 +1675,7 @@ mod tests {
         let local = tmp.path().join("workspace");
         fs::create_dir_all(&remote).unwrap();
         fs::create_dir_all(&local).unwrap();
-        fs::write(remote.join("index.html"), "<title>品牌站</title>\n").unwrap();
+        fs::write(remote.join("index.html"), "<title>另一处</title>\n").unwrap();
         fs::write(local.join("DESIGN.md"), "# 品牌站\n\n正文\n").unwrap();
         fs::write(
             local.join(".od-git.json"),

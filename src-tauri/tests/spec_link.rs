@@ -273,3 +273,109 @@ fn saved_pair_outranks_a_title() {
     assert_eq!(out.suggestions[0].reason, text::REASON_CONFIG);
     assert!(out.suggestions[0].linked);
 }
+
+#[test]
+fn duplicate_titles_do_not_autolink_then_unique_title_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let share = tmp.path().join("share");
+    let backup = share.join("不隐-工作区备份-2026-11-22-1116");
+    let unique_remote = share.join("唯一项目");
+    let shell = share.join("外壳");
+    let inner = shell.join("内层");
+    let dist = share.join("dist");
+    fs::create_dir_all(&backup).unwrap();
+    fs::create_dir_all(&unique_remote).unwrap();
+    fs::create_dir_all(&inner).unwrap();
+    fs::create_dir_all(&dist).unwrap();
+    fs::write(backup.join("DESIGN.md"), "# 不隐\n").unwrap();
+    fs::write(unique_remote.join("DESIGN.md"), "# 唯一稿\n").unwrap();
+    fs::write(shell.join("index.html"), "<title>外壳</title>\n").unwrap();
+    fs::write(inner.join("index.html"), "<title>内层</title>\n").unwrap();
+    fs::write(dist.join("index.html"), "<title>打包</title>\n").unwrap();
+    let locals = tmp.path().join("locals");
+    let first = locals.join("甲不隐");
+    let second = locals.join("乙不隐");
+    let unique_local = locals.join("唯一");
+    let dotted = locals.join(".secret");
+    let pull = locals.join("job-od-pull-stage");
+    let vela = locals.join("vela-stage-old");
+    for dir in [&first, &second, &unique_local, &dotted, &pull, &vela] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(first.join("DESIGN.md"), "# 不隐\n").unwrap();
+    fs::write(second.join("DESIGN.md"), "# 不隐\n").unwrap();
+    fs::write(unique_local.join("DESIGN.md"), "# 唯一稿\n").unwrap();
+    fs::write(unique_local.join("page.html"), "keep-local\n").unwrap();
+    fs::write(dotted.join("DESIGN.md"), "# 唯一稿\n").unwrap();
+    fs::write(pull.join("DESIGN.md"), "# 唯一稿\n").unwrap();
+    fs::write(vela.join("DESIGN.md"), "# 唯一稿\n").unwrap();
+    let store = odgit::configstore::Store::new(tmp.path().join("cfg"));
+    let git = git(tmp.path(), &share);
+    odgit::desktop::set_share_root(&git, &store, &path_str(&share)).unwrap();
+    let mut saved = odgit::config::Store::load(&store.config_path()).unwrap();
+    for dir in [&first, &second, &unique_local, &dotted, &pull, &vela] {
+        saved.data.added_folders.push(path_str(dir));
+    }
+    saved.save().unwrap();
+    let scan = odgit::desktop::scan_view(&git, &store);
+    let mut listed = Vec::new();
+    for item in &scan.locals {
+        listed.push(item.path.clone());
+    }
+    for item in &scan.remotes {
+        listed.push(item.path.clone());
+    }
+    for item in &scan.suggestions {
+        listed.push(item.local_path.clone());
+        listed.push(item.remote_path.clone());
+    }
+    let noisy = listed.iter().any(|path| {
+        let name = std::path::Path::new(path)
+            .file_name()
+            .map(|value| value.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        name.starts_with('.')
+            || name.contains("od-pull-stage")
+            || name.contains("vela-stage")
+            || name == "dist"
+            || name == "内层"
+    });
+    let dup_linked = first.join(".git").exists() || second.join(".git").exists();
+    eprintln!("fail auto {}", usize::from(dup_linked));
+    assert!(!dup_linked);
+    assert!(!noisy);
+    assert!(unique_local.join(".git").exists());
+    assert!(unique_remote.join(".git").exists());
+    assert_eq!(
+        fs::read_to_string(unique_local.join("page.html")).unwrap(),
+        "keep-local\n"
+    );
+    let local_names = scan
+        .locals
+        .iter()
+        .map(|item| file_name(&item.path))
+        .collect::<Vec<_>>();
+    assert!(local_names.iter().any(|name| name == "甲不隐"));
+    assert!(local_names.iter().any(|name| name == "乙不隐"));
+    let remote_names = scan
+        .remotes
+        .iter()
+        .map(|item| file_name(&item.path))
+        .collect::<Vec<_>>();
+    assert!(remote_names
+        .iter()
+        .any(|name| name == "不隐-工作区备份-2026-11-22-1116"));
+    assert!(scan.suggestions.iter().any(|item| {
+        item.linked
+            && file_name(&item.local_path) == "唯一"
+            && file_name(&item.remote_path) == "唯一项目"
+    }));
+    eprintln!("pass unique");
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
